@@ -41,10 +41,10 @@ function fixture() {
     throw Error('Unhandled first SQL: '+sql);
    },
    async all(){
-    if(sql.startsWith('SELECT part_index,status,bytes,sha256,duration_seconds'))return [...chunks.values()].filter(x=>x.job_id===args[0]).sort((a,b)=>a.part_index-b.part_index).map(x=>({...x}));
-    if(sql.startsWith('SELECT part_index,status,bytes,transcript,segments'))return [...chunks.values()].filter(x=>x.job_id===args[0]).sort((a,b)=>a.part_index-b.part_index).map(x=>({...x}));
-    if(sql.startsWith('SELECT part_index,status FROM job_chunks'))return [...chunks.values()].filter(x=>x.job_id===args[0]);
-    if(sql.startsWith('SELECT id,name,status,created'))return [...jobs.values()].filter(x=>x.user_id===args[0]);
+    if(sql.startsWith('SELECT part_index,status,bytes,sha256,duration_seconds'))return {results:[...chunks.values()].filter(x=>x.job_id===args[0]).sort((a,b)=>a.part_index-b.part_index).map(x=>({...x}))};
+    if(sql.startsWith('SELECT part_index,status,bytes,transcript,segments'))return {results:[...chunks.values()].filter(x=>x.job_id===args[0]).sort((a,b)=>a.part_index-b.part_index).map(x=>({...x}))};
+    if(sql.startsWith('SELECT part_index,status FROM job_chunks'))return {results:[...chunks.values()].filter(x=>x.job_id===args[0])};
+    if(sql.startsWith('SELECT id,name,status,created'))return {results:[...jobs.values()].filter(x=>x.user_id===args[0])};
     throw Error('Unhandled all SQL: '+sql);
    },
    async run(){
