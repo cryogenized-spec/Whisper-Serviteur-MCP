@@ -129,6 +129,9 @@ test('two pre-encoded audio parts upload, transcribe and merge',async()=>{
  assert.equal(created.status,201);
  const job=await data(created);assert.equal(job.part_count,2);
  const uploadKey=new URL(job.upload_url).hash.slice(1),id=job.job_id;
+ assert.equal(db.jobs.get(id)?.user_id,user.id,'created job must be owned by test user');
+ const m=await worker.fetch(req('/api/jobs/'+id+'/parts',{headers:{Authorization:'Bearer '+uploadKey}}),env);
+ assert.equal(m.status,200,'manifest: '+await m.text());
  const wav=new Uint8Array(44+4000); // valid payload shape for storage-path smoke, AI is mocked
  const base='/api/jobs/'+id+'/parts/';
  for(let i=0;i<2;i++){
