@@ -1,7 +1,7 @@
 name: Whisper Serviteur checks
 on:
   push:
-    branches: [ main, feature/resumable-multipart-transcription ]
+    branches: [ main, feature/resumable-multipart-transcription, test/public-worker-http-smoke ]
   pull_request:
 permissions:
   contents: read
@@ -17,3 +17,34 @@ jobs:
         run: node --check src/worker.js
       - name: Exercise OAuth and multipart route tests
         run: node --test tests/worker.test.mjs
+
+      - name: Probe live production and staging HTTP endpoints
+        run: |
+          python3 - <<'PY'
+          import json
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          for name in ('whisper-serviteur-mcp', 'whisper-serviteur-mcp-staging'):
+              origin=f'https://{name}.cryogenized.workers.dev'
+              def get(path):
+                  with urlopen(Request(origin+path,headers={'Accept':'application/json','User-Agent':'Mozilla/5.0 (X11; Linux x86_64) Chrome/156 Safari/537.36'}),timeout=20) as r:
+                      return json.load(r)
+              try:
+                  health=get('/health')
+              except HTTPError as err:
+                  print('HTTP diagnostic for',name,'status',err.code,'server',err.headers.get('Server'),'body',err.read(400).decode('utf-8','replace'))
+                  raise
+              assert health['version']=='0.2.0', (name,health)
+              assert health['status']=='ready', (name,health)
+              auth=get('/.well-known/oauth-authorization-server')
+              assert auth['registration_endpoint']==origin+'/register',(name,auth)
+              resource=get('/.well-known/oauth-protected-resource/mcp')
+              assert resource['resource']==origin+'/mcp',(name,resource)
+              try:
+                  with urlopen(Request(origin+'/mcp',method='GET',headers={'User-Agent':'Mozilla/5.0 (X11; Linux x86_64) Chrome/156 Safari/537.36'}),timeout=20) as r:
+                      raise AssertionError('MCP endpoint did not demand authentication')
+              except HTTPError as e:
+                  assert e.code==401,(name,e.code)
+                  assert 'resource_metadata' in e.headers.get('WWW-Authenticate','')
+              print(name+': health, OAuth discovery, and MCP auth challenge verified')
+          PY
