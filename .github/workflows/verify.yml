@@ -1,7 +1,7 @@
 name: Whisper Serviteur checks
 on:
   push:
-    branches: [ main, feature/resumable-multipart-transcription, test/public-worker-http-smoke ]
+    branches: [ main, feature/resumable-multipart-transcription, test/public-worker-http-smoke, test/mcp-client-agent-probe ]
   pull_request:
 permissions:
   contents: read
@@ -47,4 +47,34 @@ jobs:
                   assert e.code==401,(name,e.code)
                   assert 'resource_metadata' in e.headers.get('WWW-Authenticate','')
               print(name+': health, OAuth discovery, and MCP auth challenge verified')
+          PY
+
+      - name: Inspect unauthenticated MCP client user-agent compatibility
+        run: |
+          python3 - <<'PY'
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          url='https://whisper-serviteur-mcp-staging.cryogenized.workers.dev/mcp'
+          for ua in ('Python-urllib/3.14','mcp-python/1.0','ChatGPT-MCP/1.0','Mozilla/5.0 (X11; Linux x86_64) Chrome/156 Safari/537.36'):
+              for method in ('GET','POST'):
+                  init={'method':method,'headers':{'User-Agent':ua,'Accept':'application/json'}}
+                  if method=='POST':
+                      init['headers']['Content-Type']='application/json'
+                      init['data']=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}'
+                  request=Request(url,**init)
+                  try:
+                      with urlopen(request,timeout=15) as r:
+                          status=r.status
+                          body=r.read(260).decode('utf8','replace')
+                          header=r.headers.get('WWW-Authenticate','')
+                          server=r.headers.get('Server','')
+                  except HTTPError as e:
+                      status=e.code
+                      body=e.read(260).decode('utf8','replace')
+                      header=e.headers.get('WWW-Authenticate','')
+                      server=e.headers.get('Server','')
+                  print(f'{ua} {method}: status={status}; server={server}; auth_header={header[:140]}; body={body[:180]!r}',flush=True)
+                  if ua in ('mcp-python/1.0','ChatGPT-MCP/1.0'):
+                      assert status==401,(ua,method,status,body)
+                      assert 'resource_metadata=' in header,(ua,method,status,header)
           PY
