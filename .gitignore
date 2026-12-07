@@ -1,0 +1,17 @@
+/.gradle/
+/.idea/
+**/build/
+**/.cxx/
+local.properties
+*.bin
+*.gguf
+*.m4a
+*.wav
+*.mp3
+*.flac
+*.srt
+*.jks
+*.keystore
+.env
+/transcripts/
+/recordings/
