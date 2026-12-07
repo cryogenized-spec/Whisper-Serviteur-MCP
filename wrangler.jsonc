@@ -1,0 +1,27 @@
+{
+  "name": "whisper-serviteur-mcp",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-08-10",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "whisper-serviteur-mcp",
+      "database_id": "ca7fd71a-e6d6-4445-8518-eb0a20bc9d39"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "AUDIO",
+      "id": "713daee8b33a421b83da1906da951c50"
+    }
+  ],
+  "observability": {
+    "enabled": false
+  }
+}

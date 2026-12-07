@@ -1,13 +1,10 @@
 # Whisper Serviteur MCP
 
-Cloud-first meeting transcription service for ChatGPT/MCP. The phone is a client, not an inference host. No Android APK or laptop dependency is required for the primary workflow.
+Cloud-first, R2-free prototype. Original audio up to 25 MiB is uploaded intact using a private mobile web link, stored in Workers KV for 24 hours, transcribed with Workers AI Whisper Large V3 Turbo, and indexed in D1. Transcript data is isolated by staff identity. No audio/transcripts/keys in GitHub.
 
-## Requirements
-- Accept an original long M4A (first acceptance test: approximately 118 MB, 2h 01m 35s) as one logical recording. No manual splitting or compression; preserve original bytes and checksum. Automatic transport parts and temporary decoded inference windows may be used internally.
-- Authenticated, private cloud uploads; durable asynchronous jobs, progress, timestamps, complete transcript export, retries and deletion.
-- Remote MCP access for job management and transcript retrieval. Verify whether ChatGPT can pass original attachments to a custom connector; otherwise provide a secure mobile web upload interface.
-- Prefer Cloudflare Workers AI Whisper Large V3 Turbo within available free allocation; investigate private R2 multipart/direct uploads, durable orchestration and format-aware decoding. Do not split encoded M4A at arbitrary byte offsets for inference. Evaluate portable cloud faster-whisper runtime if preprocessing or model limits prevent reliable processing. No paid plan changes without user authorization.
-- Never publish private recordings, transcripts or credentials in this public GitHub repository.
+Endpoint: https://whisper-serviteur-mcp.cryogenized.workers.dev/mcp (OAuth public client registration and PKCE, stateless Streamable HTTP). Mobile web: https://whisper-serviteur-mcp.cryogenized.workers.dev/.
 
-## Status
-Cloud-first direction established. Cloud deployment and end-to-end transcription are not implemented or verified yet. The earlier Android-local preview PR is superseded; retain its history without merging it into main.
+## Deployment
+Initialize D1 with schema.sql and deploy via Wrangler using wrangler.jsonc. Generate a random private access key, store only its SHA-256 base64url hash in users (role admin). Provision staff via the admin MCP tool. Never commit keys.
+## Scope
+Prototype, not a production-audited OAuth server. Verify authorization, isolation, actual speech recognition, timestamps, file formats, refresh rotation and client compatibility before wide rollout. Model input limits may be lower than KV. Inference runs during a live HTTP request; retries are explicit. No speaker diarization or >25 MiB original-file ingestion yet. No arbitrary byte splitting of M4A. Two-hour acceptance test remains outstanding. R2 remains disabled.
