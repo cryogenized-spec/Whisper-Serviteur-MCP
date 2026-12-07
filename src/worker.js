@@ -4,7 +4,7 @@ const now=()=>Math.floor(Date.now()/1000);
 const random=()=>Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 const hash=async v=>Buffer.from(await crypto.subtle.digest("SHA-256",typeof v==="string"?new TextEncoder().encode(v):v)).toString("base64url");
 const json=(x,s=200,h={})=>new Response(JSON.stringify(x),{status:s,headers:{"Content-Type":"application/json","Cache-Control":"no-store",...h}});
-const html=(x,s=200)=>new Response(x,{status:s,headers:{"Content-Type":"text/html;charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
+const html=(x,s=200,callbackOrigin="")=>new Response(x,{status:s,headers:{"Content-Type":"text/html;charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'"+(callbackOrigin?" "+callbackOrigin:"")+"; base-uri 'none'; frame-ancestors 'none'"}});
 const esc=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const page=(title,body)=>"<!doctype html><html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>"+esc(title)+"</title><style>body{font:16px system-ui;background:#10151d;color:#eaf0f8;max-width:620px;margin:36px auto;padding:16px}input,button,select{box-sizing:border-box;font:inherit;margin:10px 0;padding:12px;width:100%;border-radius:8px}button{background:#70b9ff;color:#102030;border:0}small{color:#b5c5d4}pre{white-space:pre-wrap;overflow-wrap:anywhere}a{color:#70b9ff}</style><h1>"+esc(title)+"</h1>"+body+"</html>";
 const stmt=(e,q,...a)=>e.DB.prepare(q).bind(...a);
@@ -44,7 +44,7 @@ async function oauth(e,r,u){
    }error="<p>Invalid access key.</p>"
   }
   const hidden=["response_type","client_id","redirect_uri","code_challenge","code_challenge_method","state","scope","resource"].filter(k=>a[k]!==undefined).map(k=>'<input type="hidden" name="'+k+'" value="'+esc(a[k])+'">').join("");
-  return html(page("Connect Whisper Serviteur",error+"<p>Authorize the client at <strong>"+esc(new URL(a.redirect_uri).origin)+"</strong> to read and manage your own recordings and transcripts.</p><form method=post action=/authorize>"+hidden+'<label>Personal access key<input type=password name=access_key required autocomplete=off></label><button>Authorize</button></form>'))
+  return html(page("Connect Whisper Serviteur",error+"<p>Authorize the client at <strong>"+esc(new URL(a.redirect_uri).origin)+"</strong> to read and manage your own recordings and transcripts.</p><form method=post action=/authorize>"+hidden+'<label>Personal access key<input type=password name=access_key required autocomplete=off></label><button>Authorize</button></form>'),200,new URL(a.redirect_uri).origin)
  }
  if(p==="/token"&&r.method==="POST"){
   const a=Object.fromEntries(await r.formData());if(a.resource&&a.resource!==o+"/mcp")return bad("invalid_target","Wrong resource");
