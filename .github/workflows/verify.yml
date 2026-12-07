@@ -74,4 +74,7 @@ jobs:
                       header=e.headers.get('WWW-Authenticate','')
                       server=e.headers.get('Server','')
                   print(f'{ua} {method}: status={status}; server={server}; auth_header={header[:140]}; body={body[:180]!r}',flush=True)
+                  if ua in ('mcp-python/1.0','ChatGPT-MCP/1.0'):
+                      assert status==401,(ua,method,status,body)
+                      assert 'resource_metadata=' in header,(ua,method,status,header)
           PY
