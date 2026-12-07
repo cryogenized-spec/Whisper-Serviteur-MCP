@@ -20,7 +20,7 @@ function fixture() {
      const t=tokens.get(args[0]);return t&&t.kind==='access'&&t.expires>Date.now()/1000?{id:user.id,name:user.name,role:user.role}:null;
     }
     if(sql.startsWith('SELECT id,name,role FROM users'))return args[0]===user.key_hash?{id:user.id,name:user.name,role:user.role}:null;
-    if(sql.startsWith('SELECT j.user_id FROM jobs')){const j=jobs.get(args[0]);return j&&j.upload_hash===args[1]&&j.upload_expires>Date.now()/1000?{id:j.user_id}:null}
+    if(sql.startsWith('SELECT j.user_id FROM jobs')){const j=jobs.get(args[0]);return j&&j.upload_hash===args[1]&&j.upload_expires>Date.now()/1000?{user_id:j.user_id}:null}
     if(sql.startsWith('SELECT * FROM jobs WHERE')){const j=jobs.get(args[0]);return j&&j.user_id===args[1]?{...j}:null}
     if(sql.startsWith('SELECT status FROM job_chunks')){const p=chunks.get(chunkKey(args[0],args[1]));return p?{status:p.status}:null}
     if(sql.startsWith('SELECT * FROM job_chunks'))return {...chunks.get(chunkKey(args[0],args[1]))};
