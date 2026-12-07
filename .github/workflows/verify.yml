@@ -1,0 +1,19 @@
+name: Whisper Serviteur checks
+on:
+  push:
+    branches: [ main, feature/resumable-multipart-transcription ]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Verify Worker syntax
+        run: node --check src/worker.js
+      - name: Exercise OAuth and multipart route tests
+        run: node --test tests/worker.test.mjs
