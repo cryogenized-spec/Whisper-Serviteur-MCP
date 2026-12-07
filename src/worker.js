@@ -1,5 +1,5 @@
 import {Buffer} from "node:buffer";
-const MODEL="@cf/openai/whisper-large-v3-turbo", MAX=25*1024*1024, TTL=86400;
+const MODEL="@cf/openai/whisper-large-v3-turbo", MAX=25*1024*1024, TTL=86400, MAX_PARTS=48;
 const now=()=>Math.floor(Date.now()/1000);
 const random=()=>Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 const hash=async v=>Buffer.from(await crypto.subtle.digest("SHA-256",typeof v==="string"?new TextEncoder().encode(v):v)).toString("base64url");
@@ -63,12 +63,21 @@ async function oauth(e,r,u){
 }
 const summary=j=>({id:j.id,name:j.name,status:j.status,created:j.created,updated:j.updated,bytes:j.bytes,sha256:j.sha256,language:j.language,error:j.error});
 async function own(e,id,uid){if(typeof id!=="string")fail("job_id required");const j=await first(e,"SELECT * FROM jobs WHERE id=? AND user_id=?",id,uid);if(!j)fail("Job not found",404);return j}
+
 async function newJob(e,usr,a,o){
+ const partCount=a.part_count==null?1:Number(a.part_count);
+ if(!Number.isInteger(partCount)||partCount<1||partCount>MAX_PARTS)fail("part_count must be an integer from 1 to "+MAX_PARTS);
  const id=crypto.randomUUID(),k=random(),t=now(),name=String(a.name||"Meeting recording").slice(0,250),lang=a.language||null;
  if(lang!==null&&!/^[a-z]{2,3}$/.test(lang))fail("Use an ISO language code or omit for automatic detection");
- await run(e,"INSERT INTO jobs(id,user_id,name,status,created,updated,language,upload_hash,upload_expires) VALUES(?,?,?,?,?,?,?,?,?)",id,usr.id,name,"awaiting_upload",t,t,lang,await hash(k),t+3600);
- return {job_id:id,status:"awaiting_upload",upload_url:o+"/upload/"+id+"#"+k,expires_in:3600,max_bytes:MAX}
+ const q=stmt(e,"INSERT INTO jobs(id,user_id,name,status,created,updated,language,upload_hash,upload_expires) VALUES(?,?,?,?,?,?,?,?,?)",id,usr.id,name,partCount>1?"awaiting_parts":"awaiting_upload",t,t,lang,await hash(k),t+(partCount>1?TTL:3600));
+ if(partCount>1){
+  const entries=[q];
+  for(let i=0;i<partCount;i++)entries.push(stmt(e,"INSERT INTO job_chunks(job_id,part_index,status,updated) VALUES(?,?,?,?)",id,i,"awaiting_upload",t));
+  await e.DB.batch(entries);
+ }else await q.run();
+ return {job_id:id,status:partCount>1?"awaiting_parts":"awaiting_upload",part_count:partCount,upload_url:o+"/upload/"+id+"#"+k,expires_in:partCount>1?TTL:3600,max_bytes_per_part:MAX,requires_independently_playable_parts:partCount>1};
 }
+
 async function uploadUser(e,r,id){const k=rawBearer(r);if(k.length>=32&&k.length<=200){const j=await first(e,"SELECT j.user_id FROM jobs j JOIN users u ON u.id=j.user_id WHERE j.id=? AND j.upload_hash=? AND j.upload_expires>? AND u.revoked=0",id,await hash(k),now());if(j)return {id:j.user_id}}return user(e,r)}
 async function storeAudio(e,r,j){
  if(j.status!=="awaiting_upload")fail("Job already has audio; create a new job for a different recording",409);
@@ -105,12 +114,78 @@ async function processJob(e,j){
   return {job_id:j.id,status:"failed",error:msg}
  }
 }
+
+async function partManifest(e,j){
+ const parts=await all(e,"SELECT part_index,status,bytes,sha256,duration_seconds,error,updated FROM job_chunks WHERE job_id=? ORDER BY part_index",j.id);
+ return {job_id:j.id,status:j.status,part_count:parts.length||1,parts};
+}
+async function storePart(e,r,j,i){
+ if(!["awaiting_parts","processing_parts"].includes(j.status))fail("Job is not awaiting audio parts",409);
+ const part=await first(e,"SELECT status FROM job_chunks WHERE job_id=? AND part_index=?",j.id,i);
+ if(!part)fail("Invalid audio part index",404);
+ if(part.status!=="awaiting_upload")fail("This audio part is already uploaded",409);
+ const declared=Number(r.headers.get("Content-Length"));
+ if(declared>MAX)fail("Audio part exceeds the 25 MiB limit",413);
+ if(!r.body)fail("Audio body required");
+ const rd=r.body.getReader(),pieces=[];let size=0;
+ try{while(true){const {done,value}=await rd.read();if(done)break;size+=value.length;if(size>MAX){await rd.cancel();fail("Audio part exceeds the 25 MiB limit",413)}pieces.push(value)}}finally{rd.releaseLock()}
+ if(size<44)fail("Audio part too small");
+ const audio=new Uint8Array(size);let offset=0;
+ for(const p of pieces){audio.set(p,offset);offset+=p.length}
+ const hex=Buffer.from(await hash(audio),"base64url").toString("hex");
+ const claim=await first(e,"UPDATE job_chunks SET status='uploading',updated=? WHERE job_id=? AND part_index=? AND status='awaiting_upload' RETURNING part_index",now(),j.id,i);
+ if(!claim)fail("Another upload is in progress",409);
+ try{
+  await e.AUDIO.put("part:"+j.id+":"+i,audio,{expirationTtl:TTL});
+  await run(e,"UPDATE job_chunks SET status='uploaded',bytes=?,sha256=?,error=NULL,updated=? WHERE job_id=? AND part_index=? AND status='uploading'",size,hex,now(),j.id,i);
+  await run(e,"UPDATE jobs SET status='processing_parts',updated=? WHERE id=? AND status='awaiting_parts'",now(),j.id);
+ }catch(err){
+  await run(e,"UPDATE job_chunks SET status='awaiting_upload',error='Upload failed',updated=? WHERE job_id=? AND part_index=? AND status='uploading'",now(),j.id,i);
+  throw err;
+ }
+ return {job_id:j.id,part_index:i,status:"uploaded",bytes:size,sha256:hex};
+}
+async function processPart(e,j,i){
+ if(j.status==="completed")return partManifest(e,j);
+ if(!["awaiting_parts","processing_parts"].includes(j.status))fail("Not a multipart recording",409);
+ const p=await first(e,"SELECT * FROM job_chunks WHERE job_id=? AND part_index=?",j.id,i);
+ if(!p)fail("Invalid audio part index",404);
+ if(p.status==="completed")return {job_id:j.id,part_index:i,status:"completed",already_processed:true};
+ if(!["uploaded","failed"].includes(p.status)&&!(p.status==="processing"&&p.updated<now()-900))fail("Audio part not ready or already processing",409);
+ const claim=await first(e,"UPDATE job_chunks SET status='processing',error=NULL,updated=? WHERE job_id=? AND part_index=? AND (status IN ('uploaded','failed') OR (status='processing' AND updated<?)) RETURNING part_index",now(),j.id,i,now()-900);
+ if(!claim)fail("Audio part already claimed",409);
+ try{
+  const audio=await e.AUDIO.get("part:"+j.id+":"+i,"arrayBuffer");
+  if(!audio)throw new Error("Audio part expired; create a new multipart job and reupload.");
+  const input={audio:Buffer.from(audio).toString("base64"),task:"transcribe",vad_filter:true};
+  if(j.language)input.language=j.language;
+  const result=await e.AI.run(MODEL,input);
+  if(typeof result?.text!=="string")throw new Error("Whisper returned no transcript");
+  const reported=Number(result?.transcription_info?.duration);
+  const dur=Number.isFinite(reported)&&reported>0?reported:null;
+  await run(e,"UPDATE job_chunks SET status='completed',transcript=?,segments=?,vtt=?,duration_seconds=?,updated=?,error=NULL WHERE job_id=? AND part_index=? AND status='processing'",result.text,JSON.stringify(result.segments||[]),result.vtt||null,dur,now(),j.id,i);
+  const parts=await all(e,"SELECT part_index,status,bytes,transcript,segments FROM job_chunks WHERE job_id=? ORDER BY part_index",j.id);
+  if(parts.every(x=>x.status==="completed")){
+   const combined=parts.map(x=>x.transcript||"").join("\n\n");
+   const segments=parts.flatMap(x=>(JSON.parse(x.segments||"[]")).map(s=>({...s,part_index:x.part_index,timestamps_relative_to_part:true})));
+   const total=parts.reduce((n,x)=>n+(x.bytes||0),0);
+   await run(e,"UPDATE jobs SET status='completed',bytes=?,transcript=?,segments=?,vtt=NULL,updated=?,error=NULL WHERE id=? AND status='processing_parts'",total,combined,JSON.stringify(segments),now(),j.id);
+   return {job_id:j.id,part_index:i,status:"completed",all_parts_complete:true,parts_total:parts.length};
+  }
+  return {job_id:j.id,part_index:i,status:"completed",parts_complete:parts.filter(x=>x.status==="completed").length,parts_total:parts.length};
+ }catch(err){
+  const msg=String(err?.message||err).slice(0,500);
+  await run(e,"UPDATE job_chunks SET status='failed',error=?,updated=? WHERE job_id=? AND part_index=? AND status='processing'",msg,now(),j.id,i);
+  return {job_id:j.id,part_index:i,status:"failed",error:msg};
+ }
+}
+
 const props=(p={},req=[])=>({type:"object",properties:p,required:req,additionalProperties:false});
 const str=(description)=>({type:"string",description});
 const jid=str("Transcription job ID");
 const tool=(name,description,inputSchema,readOnlyHint=false)=>({name,description,inputSchema,annotations:{readOnlyHint,openWorldHint:false}});
 const TOOLS=[
- tool("create_transcription","Create a private upload link for an original audio file, up to 25 MiB. Open the link and select your recording. The upload page starts Whisper.",props({name:str("Meeting title"),language:str("Optional ISO language code; omit for auto-detection")})),
+ tool("create_transcription","Create a private upload link for one recording up to 25 MiB, or for 2-48 independently playable audio parts each up to 25 MiB. Select the numbered parts in your browser; this is not arbitrary byte splitting.",props({name:str("Meeting title"),language:str("Optional ISO language code; omit for auto-detection"),part_count:{type:"integer",minimum:1,maximum:MAX_PARTS,description:"Number of independently playable audio files, already split at audio-frame boundaries. Default 1."}})),
  tool("get_transcription_status","Inspect status and errors for your own recording.",props({job_id:jid},["job_id"]),true),
  tool("list_transcriptions","List your recent jobs, newest first.",props({limit:{type:"integer",minimum:1,maximum:100}}),true),
  tool("get_transcript","Get a completed transcript, optionally paginated by character offset.",props({job_id:jid,offset:{type:"integer",minimum:0},limit:{type:"integer",minimum:1,maximum:30000}},["job_id"]),true),
@@ -128,7 +203,7 @@ const ADMIN=[
 ];
 const int=(x,d,min,max)=>Number.isInteger(x)?Math.max(min,Math.min(max,x)):d;
 async function dispatch(e,usr,name,a,o){
- if(name==="get_service_info")return {model:MODEL,storage:"KV temporary audio, D1 transcripts",max_audio_bytes:MAX,audio_retention_seconds:TTL,diarization:false,long_file_support:false};
+ if(name==="get_service_info")return {model:MODEL,storage:"KV temporary audio, D1 transcripts",max_audio_bytes_per_part:MAX,max_parts:MAX_PARTS,audio_retention_seconds:TTL,diarization:false,long_file_support:"pre-segmented playable files; no arbitrary byte splitting",timestamps:"per-part relative for multipart; combined transcript text available"};
  if(name==="create_transcription")return newJob(e,usr,a,o);
  if(name==="list_transcriptions")return {jobs:(await all(e,"SELECT id,name,status,created,updated,bytes,sha256,language,error FROM jobs WHERE user_id=? ORDER BY created DESC LIMIT ?",usr.id,int(a.limit,20,1,100))).map(summary)};
  if(ADMIN.some(t=>t.name===name)){
@@ -139,9 +214,9 @@ async function dispatch(e,usr,name,a,o){
  }
  if(!TOOLS.some(t=>t.name===name))fail("Unknown tool",404);
  const j=await own(e,a.job_id,usr.id);
- if(name==="get_transcription_status")return summary(j);
- if(name==="retry_transcription")return processJob(e,j);
- if(name==="delete_transcription"){if(["processing","uploading"].includes(j.status))fail("Active job cannot be deleted yet",409);await e.AUDIO.delete("audio:"+j.id);await run(e,"DELETE FROM jobs WHERE id=? AND user_id=?",j.id,usr.id);return {deleted:true}}
+ if(name==="get_transcription_status")return (await partManifest(e,j)).parts.length?{...summary(j),...await partManifest(e,j)}:summary(j);
+ if(name==="retry_transcription"){const p=await first(e,"SELECT part_index FROM job_chunks WHERE job_id=? AND status IN ('uploaded','failed') ORDER BY part_index LIMIT 1",j.id);return p?processPart(e,j,p.part_index):j.status==="processing_parts"||j.status==="awaiting_parts"?partManifest(e,j):processJob(e,j)}
+ if(name==="delete_transcription"){if(["processing","uploading"].includes(j.status))fail("Active job cannot be deleted yet",409);const chunks=await all(e,"SELECT part_index,status FROM job_chunks WHERE job_id=?",j.id);if(chunks.some(x=>["processing","uploading"].includes(x.status)))fail("An audio part is active",409);await e.AUDIO.delete("audio:"+j.id);for(const p of chunks)await e.AUDIO.delete("part:"+j.id+":"+p.part_index);await run(e,"DELETE FROM job_chunks WHERE job_id=?",j.id);await run(e,"DELETE FROM jobs WHERE id=? AND user_id=?",j.id,usr.id);return {deleted:true}}
  if(j.status!=="completed")fail("Transcript not ready",409);
  if(name==="get_transcript"){const off=int(a.offset,0,0,j.transcript.length),lim=int(a.limit,12000,1,30000);return {job_id:j.id,text:j.transcript.slice(off,off+lim),offset:off,next_offset:off+lim<j.transcript.length?off+lim:null,total_characters:j.transcript.length}}
  if(name==="get_transcript_segments"){const s=JSON.parse(j.segments||"[]"),off=int(a.offset,0,0,s.length),lim=int(a.limit,50,1,200);return {segments:s.slice(off,off+lim),next_offset:off+lim<s.length?off+lim:null,total:s.length}}
@@ -160,24 +235,31 @@ async function mcp(e,r,u){
  if(q.id===undefined)return new Response(null,{status:202});
  if(q.method==="initialize"){
   const requested=q.params?.protocolVersion;const version=["2024-11-05","2025-03-26","2025-06-18","2025-11-25"].includes(requested)?requested:"2025-11-25";
-  return rpc(q.id,{protocolVersion:version,capabilities:{tools:{}},serverInfo:{name:"Whisper Serviteur",version:"0.1.0"},instructions:"Create a transcription, open its private upload link, select the original recording, then retrieve status and transcript. No local inference."})
+  return rpc(q.id,{protocolVersion:version,capabilities:{tools:{}},serverInfo:{name:"Whisper Serviteur",version:"0.2.0"},instructions:"Create a transcription, open its private upload link, select the original recording, then retrieve status and transcript. No local inference."})
  }
  if(q.method==="ping")return rpc(q.id,{});
  if(q.method==="tools/list")return rpc(q.id,{tools:usr.role==="admin"?[...TOOLS,...ADMIN]:TOOLS});
  if(q.method==="tools/call"){try{const result=await dispatch(e,usr,q.params?.name,q.params?.arguments||{},u.origin);return rpc(q.id,{content:[{type:"text",text:JSON.stringify(result)}]})}catch(err){return rpc(q.id,{isError:true,content:[{type:"text",text:err.status?err.message:"Service error"}]})}}
  return rpcerr(q.id,-32601,"Method not found")
 }
-const uploadPage=id=>page("Whisper Serviteur — upload",'<p>Upload your original audio file (maximum 25 MiB). Audio is kept privately for up to 24 hours; transcripts remain until deleted.</p><input id=file type=file accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.flac,.webm"><button id=go>Upload and transcribe</button><pre id=status></pre><script>const key=location.hash.slice(1),id='+JSON.stringify(id)+';history.replaceState(null,"",location.pathname);const f=document.getElementById("file"),b=document.getElementById("go"),s=document.getElementById("status");async function call(p,body){const r=await fetch("/api/jobs/"+id+"/"+p,{method:"POST",headers:{Authorization:"Bearer "+key,"Content-Type":"application/octet-stream"},body});const j=await r.json();if(!r.ok)throw Error(j.error||"Request failed");return j}b.onclick=async()=>{if(!key||!f.files[0]){s.textContent="Open the original private upload link and choose a file.";return}b.disabled=true;try{s.textContent="Uploading original audio…";const j=await call("upload",f.files[0]);s.textContent="Uploaded "+j.bytes+" bytes. Transcribing in cloud…";const result=await call("process");s.textContent=JSON.stringify(result,null,2)}catch(e){s.textContent=e.message+" — check job status in your MCP client."}finally{b.disabled=false}}</script>');
-const home=()=>page("Whisper Serviteur",'<p>Cloud transcription with Whisper Large V3 Turbo. Connect an MCP client using <code>/mcp</code>, or upload from this page.</p><label>Personal access key<input id=key type=password autocomplete=off></label><label>Meeting name<input id=name placeholder="Morning meeting"></label><button id=go>Create private upload link</button><pre id=status></pre><script>document.getElementById("go").onclick=async()=>{const s=document.getElementById("status");try{const r=await fetch("/api/jobs",{method:"POST",headers:{Authorization:"Bearer "+document.getElementById("key").value,"Content-Type":"application/json"},body:JSON.stringify({name:document.getElementById("name").value})});const j=await r.json();if(!r.ok)throw Error(j.error);location.href=j.upload_url}catch(e){s.textContent=e.message}}</script>');
+
+const uploadPage=id=>page("Whisper Serviteur — upload",'<p>Upload one original audio file (max 25 MiB), or choose the correct number of independently playable pre-split audio parts (max 25 MiB each). Split M4A/MP3 with an audio encoder; do not simply divide the file into byte slices.</p><input id=file type=file multiple accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.flac,.webm"><button id=go>Upload and transcribe</button><pre id=status></pre><script>const key=location.hash.slice(1),id='+JSON.stringify(id)+';history.replaceState(null,"",location.pathname);const f=document.getElementById("file"),b=document.getElementById("go"),s=document.getElementById("status");async function call(url,method,body){const r=await fetch(url,{method,headers:{Authorization:"Bearer "+key,...(body?{"Content-Type":"application/octet-stream"}:{})},body});const j=await r.json();if(!r.ok)throw Error(j.error||"Request failed");return j}b.onclick=async()=>{if(!key||!f.files.length){s.textContent="Open the original private upload link and choose a file.";return}b.disabled=true;try{const base="/api/jobs/"+id;const manifest=await call(base+"/parts","GET");const parts=manifest.parts||[];const files=[...f.files].sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));if(files.length!==manifest.part_count)throw Error("Expected "+manifest.part_count+" files in numerical filename order; selected "+files.length);if(manifest.part_count===1){s.textContent="Uploading audio...";const j=await call(base+"/upload","POST",files[0]);s.textContent="Uploaded "+j.bytes+" bytes. Transcribing in cloud...";const result=await call(base+"/process","POST");s.textContent=JSON.stringify(result,null,2)}else{for(let i=0;i<files.length;i++){const part=parts[i];if(part.status==="completed")continue;if(part.status==="awaiting_upload"){s.textContent="Uploading part "+(i+1)+"/"+files.length+" ("+files[i].name+")";await call(base+"/parts/"+i+"/upload","POST",files[i]);}s.textContent="Transcribing part "+(i+1)+"/"+files.length;const result=await call(base+"/parts/"+i+"/process","POST");if(result.status==="failed")throw Error("Part "+(i+1)+": "+result.error)}s.textContent="All parts processed. Retrieve combined transcript from your MCP client."}}catch(e){s.textContent=e.message+" — the job is resumable; retry with the same numbered files."}finally{b.disabled=false}}</script>');
+
+const home=()=>page("Whisper Serviteur",'<p>Cloud transcription with Whisper Large V3 Turbo. Connect an MCP client using <code>/mcp</code>, or upload from this page.</p><label>Personal access key<input id=key type=password autocomplete=off></label><label>Meeting name<input id=name placeholder="Morning meeting"></label><label>Number of independently encoded audio parts<input id=parts type=number min=1 max=48 value=1></label><button id=go>Create private upload link</button><pre id=status></pre><script>document.getElementById("go").onclick=async()=>{const s=document.getElementById("status");try{const r=await fetch("/api/jobs",{method:"POST",headers:{Authorization:"Bearer "+document.getElementById("key").value,"Content-Type":"application/json"},body:JSON.stringify({name:document.getElementById("name").value,part_count:Number(document.getElementById("parts").value)})});const j=await r.json();if(!r.ok)throw Error(j.error);location.href=j.upload_url}catch(e){s.textContent=e.message}}</script>');
 export default {async fetch(r,e){
  const u=new URL(r.url),p=u.pathname;
  try{
-  if(p==="/health")return json({service:"whisper-serviteur-mcp",version:"0.1.0",model:MODEL,storage:"kv+d1",status:"ready"});
+  if(p==="/health")return json({service:"whisper-serviteur-mcp",version:"0.2.0",model:MODEL,storage:"kv+d1",status:"ready"});
   if(p==="/"&&r.method==="GET")return html(home());
   const o=await oauth(e,r,u);if(o)return o;
   if(p==="/mcp")return mcp(e,r,u);
   if(/^\/upload\/[0-9a-f-]{36}$/.test(p)&&r.method==="GET")return html(uploadPage(p.split("/")[2]));
   if(p==="/api/jobs"&&r.method==="POST"){const usr=await user(e,r);if(!usr)return unauth(u.origin);return json(await newJob(e,usr,await r.json(),u.origin),201)}
+
+  const manifest=/^\/api\/jobs\/([0-9a-f-]{36})\/parts$/.exec(p);
+  if(manifest&&r.method==="GET"){const usr=await uploadUser(e,r,manifest[1]);if(!usr)return unauth(u.origin);return json(await partManifest(e,await own(e,manifest[1],usr.id)))}
+  const partRoute=/^\/api\/jobs\/([0-9a-f-]{36})\/parts\/(\d+)\/(upload|process)$/.exec(p);
+  if(partRoute&&r.method==="POST"){const usr=await uploadUser(e,r,partRoute[1]);if(!usr)return unauth(u.origin);const j=await own(e,partRoute[1],usr.id),idx=Number(partRoute[2]);return json(partRoute[3]==="upload"?await storePart(e,r,j,idx):await processPart(e,j,idx))}
   const m=/^\/api\/jobs\/([0-9a-f-]{36})\/(upload|process)$/.exec(p);
   if(m&&r.method==="POST"){const usr=await uploadUser(e,r,m[1]);if(!usr)return unauth(u.origin);const j=await own(e,m[1],usr.id);return json(m[2]==="upload"?await storeAudio(e,r,j):await processJob(e,j))}
   return json({error:"Not found"},404)

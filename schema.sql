@@ -7,3 +7,19 @@ CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(user_id,created DESC);
 CREATE INDEX IF NOT EXISTS token_user ON tokens(user_id);
 CREATE INDEX IF NOT EXISTS token_expiry ON tokens(expires);
 CREATE INDEX IF NOT EXISTS code_expiry ON codes(expires);
+-- Multipart files consist of complete, independently playable encoded audio parts.
+CREATE TABLE IF NOT EXISTS job_chunks (
+ job_id TEXT NOT NULL,
+ part_index INTEGER NOT NULL,
+ status TEXT NOT NULL,
+ bytes INTEGER,
+ sha256 TEXT,
+ transcript TEXT,
+ segments TEXT,
+ vtt TEXT,
+ duration_seconds REAL,
+ error TEXT,
+ updated INTEGER NOT NULL,
+ PRIMARY KEY (job_id, part_index)
+);
+CREATE INDEX IF NOT EXISTS job_chunks_status ON job_chunks(job_id,status);
