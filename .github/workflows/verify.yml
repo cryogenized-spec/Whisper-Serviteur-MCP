@@ -27,9 +27,13 @@ jobs:
           for name in ('whisper-serviteur-mcp', 'whisper-serviteur-mcp-staging'):
               origin=f'https://{name}.cryogenized.workers.dev'
               def get(path):
-                  with urlopen(Request(origin+path,headers={'Accept':'application/json'}),timeout=20) as r:
+                  with urlopen(Request(origin+path,headers={'Accept':'application/json','User-Agent':'Mozilla/5.0 (X11; Linux x86_64) Chrome/156 Safari/537.36'}),timeout=20) as r:
                       return json.load(r)
-              health=get('/health')
+              try:
+                  health=get('/health')
+              except HTTPError as err:
+                  print('HTTP diagnostic for',name,'status',err.code,'server',err.headers.get('Server'),'body',err.read(400).decode('utf-8','replace'))
+                  raise
               assert health['version']=='0.2.0', (name,health)
               assert health['status']=='ready', (name,health)
               auth=get('/.well-known/oauth-authorization-server')
