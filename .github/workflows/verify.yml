@@ -41,7 +41,7 @@ jobs:
               resource=get('/.well-known/oauth-protected-resource/mcp')
               assert resource['resource']==origin+'/mcp',(name,resource)
               try:
-                  with urlopen(Request(origin+'/mcp',method='GET'),timeout=20) as r:
+                  with urlopen(Request(origin+'/mcp',method='GET',headers={'User-Agent':'Mozilla/5.0 (X11; Linux x86_64) Chrome/156 Safari/537.36'}),timeout=20) as r:
                       raise AssertionError('MCP endpoint did not demand authentication')
               except HTTPError as e:
                   assert e.code==401,(name,e.code)
