@@ -69,13 +69,13 @@ async function newJob(e,usr,a,o){
  if(!Number.isInteger(partCount)||partCount<1||partCount>MAX_PARTS)fail("part_count must be an integer from 1 to "+MAX_PARTS);
  const id=crypto.randomUUID(),k=random(),t=now(),name=String(a.name||"Meeting recording").slice(0,250),lang=a.language||null;
  if(lang!==null&&!/^[a-z]{2,3}$/.test(lang))fail("Use an ISO language code or omit for automatic detection");
- const q=stmt(e,"INSERT INTO jobs(id,user_id,name,status,created,updated,language,upload_hash,upload_expires) VALUES(?,?,?,?,?,?,?,?,?)",id,usr.id,name,partCount>1?"awaiting_parts":"awaiting_upload",t,t,lang,await hash(k),t+3600);
+ const q=stmt(e,"INSERT INTO jobs(id,user_id,name,status,created,updated,language,upload_hash,upload_expires) VALUES(?,?,?,?,?,?,?,?,?)",id,usr.id,name,partCount>1?"awaiting_parts":"awaiting_upload",t,t,lang,await hash(k),t+(partCount>1?TTL:3600));
  if(partCount>1){
   const entries=[q];
   for(let i=0;i<partCount;i++)entries.push(stmt(e,"INSERT INTO job_chunks(job_id,part_index,status,updated) VALUES(?,?,?,?)",id,i,"awaiting_upload",t));
   await e.DB.batch(entries);
  }else await q.run();
- return {job_id:id,status:partCount>1?"awaiting_parts":"awaiting_upload",part_count:partCount,upload_url:o+"/upload/"+id+"#"+k,expires_in:3600,max_bytes_per_part:MAX,requires_independently_playable_parts:partCount>1};
+ return {job_id:id,status:partCount>1?"awaiting_parts":"awaiting_upload",part_count:partCount,upload_url:o+"/upload/"+id+"#"+k,expires_in:partCount>1?TTL:3600,max_bytes_per_part:MAX,requires_independently_playable_parts:partCount>1};
 }
 
 async function uploadUser(e,r,id){const k=rawBearer(r);if(k.length>=32&&k.length<=200){const j=await first(e,"SELECT j.user_id FROM jobs j JOIN users u ON u.id=j.user_id WHERE j.id=? AND j.upload_hash=? AND j.upload_expires>? AND u.revoked=0",id,await hash(k),now());if(j)return {id:j.user_id}}return user(e,r)}
