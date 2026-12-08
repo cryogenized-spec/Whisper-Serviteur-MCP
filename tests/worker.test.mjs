@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { Script } from 'node:vm';
 import worker from '../src/worker.js';
 
 const ORIGIN = 'https://whisper-serviteur-mcp-staging.cryogenized.workers.dev';
@@ -172,4 +173,16 @@ test('lost upload URL recovery rotates the capability and preserves job ownershi
  assert.notEqual(new URL(third.upload_url).hash.slice(1),newKey);
  assert.equal((await worker.fetch(req('/api/jobs/'+id+'/parts',{headers:{Authorization:'Bearer '+newKey}}),env)).status,401);
  assert.equal((await worker.fetch(req('/api/jobs/'+id+'/parts',{headers:{Authorization:'Bearer '+new URL(third.upload_url).hash.slice(1)}}),env)).status,200);
+});
+
+test('browser uploader and home recovery scripts parse as JavaScript',async()=>{
+ const {env}=fixture();
+ for(const path of ['/','/upload/00000000-0000-4000-8000-000000000000']){
+  const res=await worker.fetch(req(path),env);
+  assert.equal(res.status,200);
+  const document=await res.text();
+  const script=document.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(script,'missing inline browser JavaScript at '+path);
+  assert.doesNotThrow(()=>new Script(script[1]),'invalid browser JavaScript at '+path);
+ }
 });
