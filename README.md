@@ -27,3 +27,8 @@ Use wrangler.jsonc, initialize a new D1 database with schema.sql, and bind the s
 ## Validation
 
 GitHub Actions runs Node syntax checks and tests/worker.test.mjs, covering OAuth discovery, a mocked authorization-code PKCE exchange, the 13 MCP tools and a two-part upload/transcribe/merge path against mock D1/KV/AI bindings. External MCP OAuth sign-in, live Worker audio upload, real two-hour audio acceptance, mobile UX and end-to-end staff access are not yet proven by these mocks and must be tested before general rollout.
+## Recover an interrupted or lost upload (v0.2.1)
+
+The upload page remembers its private capability in `sessionStorage` for the current browser tab even after hiding the token from the address bar. If the tab is lost, open the service homepage, enter your **personal access key** and the unfinished **job ID**, and click **Recover an unfinished upload**. MCP clients can instead call `renew_upload_link` for that job. The recovery operation is owner-only, returns a fresh private upload URL valid for 24 hours, and revokes the previous URL. It does not recover audio that has already expired from KV; the 24-hour audio retention limit remains unchanged. Completed jobs cannot be renewed.
+
+Never paste personal keys or private upload URLs into GitHub issues, CI logs or shared documents. Keep the URL fragment private.
