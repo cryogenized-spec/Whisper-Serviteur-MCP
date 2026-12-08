@@ -62,6 +62,10 @@ function fixture() {
       if(sql.includes("status='failed'"))Object.assign(part,{status:'failed',error:args[0],updated:args[1]});
       return {success:true};
     }
+    if(sql.startsWith('UPDATE jobs SET upload_hash=')){
+      const j=jobs.get(args[3]);if(!j||j.user_id!==args[4])throw Error('Missing owned job for rotation');
+      j.upload_hash=args[0];j.upload_expires=args[1];j.updated=args[2];return {success:true};
+    }
     if(sql.startsWith('UPDATE jobs SET status=')){
       const id=sql.includes("bytes=?,transcript=?,segments=?")?args[4]:args[1];
       const j=jobs.get(id);if(!j)throw Error('Missing job update');
@@ -93,7 +97,7 @@ const data=async r=>r.json();
 test('health, OAuth discovery and protected MCP response',async()=>{
  const {env}=fixture();
  const h=await data(await worker.fetch(req('/health'),env));
- assert.equal(h.version,'0.2.0');
+ assert.equal(h.version,'0.2.1');
  const meta=await data(await worker.fetch(req('/.well-known/oauth-authorization-server'),env));
  assert.equal(meta.code_challenge_methods_supported[0],'S256');
  assert.ok(meta.registration_endpoint.endsWith('/register'));
@@ -120,7 +124,7 @@ test('PKCE authorization-code exchange grants bearer MCP tools',async()=>{
  assert.equal(token.status,200);
  const access=(await data(token)).access_token;
  const mcp=await data(await worker.fetch(req('/mcp',{method:'POST',headers:{Authorization:'Bearer '+access,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})}),env));
- assert.equal(mcp.result.tools.length,13);
+ assert.equal(mcp.result.tools.length,14);
 });
 
 test('two pre-encoded audio parts upload, transcribe and merge',async()=>{
@@ -146,4 +150,26 @@ test('two pre-encoded audio parts upload, transcribe and merge',async()=>{
  const manifest=await data(await worker.fetch(req('/api/jobs/'+id+'/parts',{headers:{Authorization:'Bearer '+uploadKey}}),env));
  assert.equal(manifest.parts.length,2);
  assert.ok(manifest.parts.every(p=>p.status==='completed'));
+});
+
+test('lost upload URL recovery rotates the capability and preserves job ownership',async()=>{
+ const {env}=fixture();
+ const created=await data(await worker.fetch(req('/api/jobs',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({name:'Resumable recording',part_count:2})}),env));
+ const id=created.job_id,oldKey=new URL(created.upload_url).hash.slice(1);
+ const page=await worker.fetch(req('/upload/'+id),env);
+ assert.equal(page.status,200);
+ assert.match(await page.text(),/sessionStorage\.setItem/);
+ const bad=await worker.fetch(req('/api/jobs/'+id+'/renew-upload',{method:'POST',headers:{Authorization:'Bearer '+'B'.repeat(44)}}),env);
+ assert.equal(bad.status,401,'only an authenticated owner may renew links');
+ const recovered=await data(await worker.fetch(req('/api/jobs/'+id+'/renew-upload',{method:'POST',headers:{Authorization:'Bearer '+key}}),env));
+ assert.equal(recovered.previous_link_revoked,true);
+ const newKey=new URL(recovered.upload_url).hash.slice(1);
+ assert.notEqual(newKey,oldKey);
+ assert.equal((await worker.fetch(req('/api/jobs/'+id+'/parts',{headers:{Authorization:'Bearer '+oldKey}}),env)).status,401);
+ assert.equal((await worker.fetch(req('/api/jobs/'+id+'/parts',{headers:{Authorization:'Bearer '+newKey}}),env)).status,200);
+ const command=await data(await worker.fetch(req('/mcp',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'renew_upload_link',arguments:{job_id:id}}})}),env));
+ const third=JSON.parse(command.result.content[0].text);
+ assert.notEqual(new URL(third.upload_url).hash.slice(1),newKey);
+ assert.equal((await worker.fetch(req('/api/jobs/'+id+'/parts',{headers:{Authorization:'Bearer '+newKey}}),env)).status,401);
+ assert.equal((await worker.fetch(req('/api/jobs/'+id+'/parts',{headers:{Authorization:'Bearer '+new URL(third.upload_url).hash.slice(1)}}),env)).status,200);
 });
