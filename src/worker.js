@@ -98,7 +98,7 @@ async function importArchive(e,usr,j,urlValue){
  if(parts.length<2||!["awaiting_parts","processing_parts"].includes(j.status))fail("This job does not accept multipart audio archives",409);
  const source=trustedArchiveURL(urlValue);
  let response;
- try{response=await fetch(source,{method:"GET",redirect:"error",headers:{"Accept":"application/zip"},signal:AbortSignal.timeout(120000)})}catch{fail("The private archive could not be downloaded",502)}
+ try{response=await fetch(source,{method:"GET",redirect:"follow",headers:{"Accept":"application/zip"},signal:AbortSignal.timeout(120000)})}catch(err){const type=String(err?.name||"Error").replace(/[^A-Za-z]/g,"").slice(0,30),detail=String(err?.message||"unknown").replace(/https?:\/\/\S+/g,"[private URL]").slice(0,120);fail("Private archive fetch failed ("+type+"): "+detail,502)}
  if(!response.ok||!response.body)fail("Private archive download failed (HTTP "+response.status+")",502);
  const declared=Number(response.headers.get("Content-Length"));
  if(declared>MAX_ARCHIVE_BYTES)fail("Archive exceeds size limit",413);
