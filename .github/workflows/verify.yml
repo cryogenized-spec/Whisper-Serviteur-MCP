@@ -34,7 +34,7 @@ jobs:
               except HTTPError as err:
                   print('HTTP diagnostic for',name,'status',err.code,'server',err.headers.get('Server'),'body',err.read(400).decode('utf-8','replace'))
                   raise
-              assert health['version']==('0.2.2' if name.endswith('-staging') else '0.2.1'), (name,health)
+              assert health['version']=='0.2.2', (name,health)
               assert health['status']=='ready', (name,health)
               auth=get('/.well-known/oauth-authorization-server')
               assert auth['registration_endpoint']==origin+'/register',(name,auth)
