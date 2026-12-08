@@ -86,6 +86,66 @@ async function renewUpload(e,usr,j,o){
  await run(e,"UPDATE jobs SET upload_hash=?,upload_expires=?,updated=? WHERE id=? AND user_id=?",await hash(key),t+TTL,t,j.id,usr.id);
  return {job_id:j.id,status:j.status,upload_url:o+"/upload/"+j.id+"#"+key,expires_in:TTL,previous_link_revoked:true};
 }
+
+const MAX_ARCHIVE_BYTES=70*1024*1024;
+function trustedArchiveURL(value){
+ let u;try{u=new URL(String(value))}catch{fail("Invalid secure archive URL")}
+ if(u.protocol!=="https:"||u.port||u.username||u.password||u.hash||!u.hostname.endsWith(".oaiusercontent.com")||!u.pathname.startsWith("/files/")||!u.searchParams.has("sig"))fail("Archive URL must be a signed private file link");
+ return u.href;
+}
+async function importArchive(e,usr,j,urlValue){
+ const parts=await all(e,"SELECT part_index,status FROM job_chunks WHERE job_id=? ORDER BY part_index",j.id);
+ if(parts.length<2||!["awaiting_parts","processing_parts"].includes(j.status))fail("This job does not accept multipart audio archives",409);
+ const source=trustedArchiveURL(urlValue);
+ let response;
+ try{response=await fetch(source,{method:"GET",redirect:"error",headers:{"Accept":"application/zip"},signal:AbortSignal.timeout(120000)})}catch{fail("The private archive could not be downloaded",502)}
+ if(!response.ok||!response.body)fail("Private archive download failed (HTTP "+response.status+")",502);
+ const declared=Number(response.headers.get("Content-Length"));
+ if(declared>MAX_ARCHIVE_BYTES)fail("Archive exceeds size limit",413);
+ const reader=response.body.getReader(),chunks=[];let total=0;
+ try{
+  while(true){
+   const {value,done}=await reader.read();if(done)break;
+   total+=value.length;if(total>MAX_ARCHIVE_BYTES){await reader.cancel();fail("Archive exceeds size limit",413)}
+   chunks.push(value);
+  }
+ }finally{reader.releaseLock()}
+ const data=new Uint8Array(total);let fill=0;
+ for(const c of chunks){data.set(c,fill);fill+=c.length}
+ const view=new DataView(data.buffer),read16=p=>view.getUint16(p,true),read32=p=>view.getUint32(p,true);
+ const statuses=new Map(parts.map(p=>[p.part_index,p.status])),seen=new Set(),updates=[];
+ let pos=0;
+ while(pos+4<=data.length){
+  const sig=read32(pos);
+  if(sig===0x02014b50||sig===0x06054b50)break;
+  if(sig!==0x04034b50||pos+30>data.length)fail("Invalid ZIP archive: malformed file header");
+  const flags=read16(pos+6),method=read16(pos+8),size=read32(pos+18),original=read32(pos+22),nameLen=read16(pos+26),extraLen=read16(pos+28);
+  if(flags&1||flags&8||method!==0||original!==size)fail("Use an unencrypted ZIP with individually playable, stored M4A parts");
+  const begin=pos+30+nameLen+extraLen,end=begin+size;
+  if(end>data.length)fail("Invalid ZIP archive: truncated audio file");
+  const name=new TextDecoder().decode(data.subarray(pos+30,pos+30+nameLen));
+  const match=/part_(\d+)\.m4a$/.exec(name);
+  if(match){
+   const i=Number(match[1]);
+   if(!statuses.has(i)||seen.has(i)||size<44||size>MAX)fail("Archive contains an invalid or duplicate audio part");
+   seen.add(i);
+   const status=statuses.get(i);
+   if(status==="awaiting_upload"){
+    const audio=data.subarray(begin,end);
+    const request=new Request("https://local.whisper.invalid/upload",{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:audio});
+    const current=await first(e,"SELECT * FROM jobs WHERE id=? AND user_id=?",j.id,usr.id);
+    await storePart(e,request,current,i);
+    updates.push({part_index:i,status:"uploaded",bytes:size});
+   }else if(["uploaded","completed","processing","failed"].includes(status)){
+    updates.push({part_index:i,status:"already_"+status});
+   }else fail("Audio part is busy; retry after it finishes",409);
+  }
+  pos=end;
+ }
+ if(seen.size!==parts.length)fail("Archive has "+seen.size+" audio files, but the job requires "+parts.length);
+ return {job_id:j.id,audio_parts:seen.size,imported:updates.filter(x=>x.status==="uploaded").length,parts:updates};
+}
+
 async function uploadUser(e,r,id){const k=rawBearer(r);if(k.length>=32&&k.length<=200){const j=await first(e,"SELECT j.user_id FROM jobs j JOIN users u ON u.id=j.user_id WHERE j.id=? AND j.upload_hash=? AND j.upload_expires>? AND u.revoked=0",id,await hash(k),now());if(j)return {id:j.user_id}}return user(e,r)}
 async function storeAudio(e,r,j){
  if(j.status!=="awaiting_upload")fail("Job already has audio; create a new job for a different recording",409);
@@ -245,7 +305,7 @@ async function mcp(e,r,u){
  if(q.id===undefined)return new Response(null,{status:202});
  if(q.method==="initialize"){
   const requested=q.params?.protocolVersion;const version=["2024-11-05","2025-03-26","2025-06-18","2025-11-25"].includes(requested)?requested:"2025-11-25";
-  return rpc(q.id,{protocolVersion:version,capabilities:{tools:{}},serverInfo:{name:"Whisper Serviteur",version:"0.2.1"},instructions:"Create a transcription, open its private upload link, select the original recording, then retrieve status and transcript. No local inference."})
+  return rpc(q.id,{protocolVersion:version,capabilities:{tools:{}},serverInfo:{name:"Whisper Serviteur",version:"0.2.2"},instructions:"Create a transcription, open its private upload link, select the original recording, then retrieve status and transcript. No local inference."})
  }
  if(q.method==="ping")return rpc(q.id,{});
  if(q.method==="tools/list")return rpc(q.id,{tools:usr.role==="admin"?[...TOOLS,...ADMIN]:TOOLS});
@@ -255,15 +315,20 @@ async function mcp(e,r,u){
 
 const uploadPage=id=>page("Whisper Serviteur — upload",'<p>Upload one original audio file (max 25 MiB), or choose the correct number of independently playable pre-split audio parts (max 25 MiB each). The private link is remembered for this browser tab. If it expires or is lost, renew it using your personal access key or the renew_upload_link MCP tool. Split M4A/MP3 with an audio encoder; do not simply divide the file into byte slices.</p><input id=file type=file multiple accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.flac,.webm"><button id=go>Upload and transcribe</button><pre id=status></pre><script>const id='+JSON.stringify(id)+',freshKey=location.hash.slice(1),storageKey="whisper-upload:"+id,key=freshKey||sessionStorage.getItem(storageKey)||"";if(freshKey)sessionStorage.setItem(storageKey,freshKey);history.replaceState(null,"",location.pathname);const f=document.getElementById("file"),b=document.getElementById("go"),s=document.getElementById("status");async function call(url,method,body){const r=await fetch(url,{method,headers:{Authorization:"Bearer "+key,...(body?{"Content-Type":"application/octet-stream"}:{})},body});const j=await r.json();if(!r.ok)throw Error(j.error||"Request failed");return j}b.onclick=async()=>{if(!key||!f.files.length){s.textContent="Open the original private upload link and choose a file.";return}b.disabled=true;try{const base="/api/jobs/"+id;const manifest=await call(base+"/parts","GET");const parts=manifest.parts||[];const files=[...f.files].sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));if(files.length!==manifest.part_count)throw Error("Expected "+manifest.part_count+" files in numerical filename order; selected "+files.length);if(manifest.part_count===1){s.textContent="Uploading audio...";const j=await call(base+"/upload","POST",files[0]);s.textContent="Uploaded "+j.bytes+" bytes. Transcribing in cloud...";const result=await call(base+"/process","POST");s.textContent=JSON.stringify(result,null,2)}else{for(let i=0;i<files.length;i++){const part=parts[i];if(part.status==="completed")continue;if(part.status==="awaiting_upload"){s.textContent="Uploading part "+(i+1)+"/"+files.length+" ("+files[i].name+")";await call(base+"/parts/"+i+"/upload","POST",files[i]);}s.textContent="Transcribing part "+(i+1)+"/"+files.length;const result=await call(base+"/parts/"+i+"/process","POST");if(result.status==="failed")throw Error("Part "+(i+1)+": "+result.error)}s.textContent="All parts processed. Retrieve combined transcript from your MCP client."}}catch(e){s.textContent=e.message+" — the job is resumable; retry with the same numbered files."}finally{b.disabled=false}}</script>');
 
+const importPage=id=>page("Whisper Serviteure — private archive import",'<p>Import independently playable, numbered M4A audio parts from a private ZIP transfer link into an existing transcription job. Your original recording remains unchanged.</p><label>Personal access key<input id=key type=password autocomplete=off></label><label>Signed private ZIP link<input id=source type=url></label><button id=go>Import audio parts to Cloudflare</button><pre id=status></pre><script>document.getElementById("go").onclick=async()=>{const s=document.getElementById("status"),b=document.getElementById("go");b.disabled=true;s.textContent="Importing private audio archive...";try{const r=await fetch("/api/jobs/"+'+JSON.stringify(id)+'+"/import-archive",{method:"POST",headers:{Authorization:"Bearer "+document.getElementById("key").value,"Content-Type":"application/json"},body:JSON.stringify({source_url:document.getElementById("source").value})});const j=await r.json();if(!r.ok)throw Error(j.error||"Import failed");s.textContent=JSON.stringify(j,null,2)}catch(e){s.textContent=e.message}finally{b.disabled=false}}</script>');
 const home=()=>page("Whisper Serviteur",'<p>Cloud transcription with Whisper Large V3 Turbo. Connect an MCP client using <code>/mcp</code>, or upload from this page.</p><label>Personal access key<input id=key type=password autocomplete=off></label><label>Meeting name<input id=name placeholder="Morning meeting"></label><label>Number of independently encoded audio parts<input id=parts type=number min=1 max=48 value=1></label><button id=go>Create private upload link</button><label>Unfinished job ID<input id=resumeId placeholder="Existing transcription job ID"></label><button id=resume>Recover an unfinished upload</button><pre id=status></pre><script>document.getElementById("go").onclick=async()=>{const s=document.getElementById("status");try{const r=await fetch("/api/jobs",{method:"POST",headers:{Authorization:"Bearer "+document.getElementById("key").value,"Content-Type":"application/json"},body:JSON.stringify({name:document.getElementById("name").value,part_count:Number(document.getElementById("parts").value)})});const j=await r.json();if(!r.ok)throw Error(j.error);location.href=j.upload_url}catch(e){s.textContent=e.message}};document.getElementById("resume").onclick=async()=>{const s=document.getElementById("status"),id=document.getElementById("resumeId").value.trim();try{if(!/^[0-9a-f-]{36}$/.test(id))throw Error("Enter a valid transcription job ID");const r=await fetch("/api/jobs/"+id+"/renew-upload",{method:"POST",headers:{Authorization:"Bearer "+document.getElementById("key").value}});const j=await r.json();if(!r.ok)throw Error(j.error||"Unable to renew upload link");location.href=j.upload_url}catch(e){s.textContent=e.message}}</script>');
 export default {async fetch(r,e){
  const u=new URL(r.url),p=u.pathname;
  try{
-  if(p==="/health")return json({service:"whisper-serviteur-mcp",version:"0.2.1",model:MODEL,storage:"kv+d1",status:"ready"});
+  if(p==="/health")return json({service:"whisper-serviteur-mcp",version:"0.2.2",model:MODEL,storage:"kv+d1",status:"ready"});
   if(p==="/"&&r.method==="GET")return html(home());
   const o=await oauth(e,r,u);if(o)return o;
   if(p==="/mcp")return mcp(e,r,u);
+  const importPagePath=/^\/import\/([0-9a-f-]{36})$/.exec(p);
+  if(importPagePath&&r.method==="GET")return html(importPage(importPagePath[1]));
   if(/^\/upload\/[0-9a-f-]{36}$/.test(p)&&r.method==="GET")return html(uploadPage(p.split("/")[2]));
+  const importRoute=/^\/api\/jobs\/([0-9a-f-]{36})\/import-archive$/.exec(p);
+  if(importRoute&&r.method==="POST"){const usr=await user(e,r);if(!usr)return unauth(u.origin);const j=await own(e,importRoute[1],usr.id);const b=await r.json();return json(await importArchive(e,usr,j,b.source_url));}
   if(p==="/api/jobs"&&r.method==="POST"){const usr=await user(e,r);if(!usr)return unauth(u.origin);return json(await newJob(e,usr,await r.json(),u.origin),201)}
 
   const renew=/^\/api\/jobs\/([0-9a-f-]{36})\/renew-upload$/.exec(p);
