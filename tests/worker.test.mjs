@@ -98,7 +98,7 @@ const data=async r=>r.json();
 test('health, OAuth discovery and protected MCP response',async()=>{
  const {env}=fixture();
  const h=await data(await worker.fetch(req('/health'),env));
- assert.equal(h.version,'0.2.1');
+ assert.equal(h.version,'0.2.2');
  const meta=await data(await worker.fetch(req('/.well-known/oauth-authorization-server'),env));
  assert.equal(meta.code_challenge_methods_supported[0],'S256');
  assert.ok(meta.registration_endpoint.endsWith('/register'));
@@ -185,4 +185,44 @@ test('browser uploader and home recovery scripts parse as JavaScript',async()=>{
   assert.ok(script,'missing inline browser JavaScript at '+path);
   assert.doesNotThrow(()=>new Script(script[1]),'invalid browser JavaScript at '+path);
  }
+});
+
+function storedZip(files){
+ const enc=new TextEncoder(),items=[];let total=0;
+ for(const [name,bytes] of files){
+  const n=enc.encode(name),h=new Uint8Array(30),v=new DataView(h.buffer);
+  v.setUint32(0,0x04034b50,true);v.setUint16(4,20,true);v.setUint32(18,bytes.length,true);
+  v.setUint32(22,bytes.length,true);v.setUint16(26,n.length,true);
+  items.push(h,n,bytes);total+=h.length+n.length+bytes.length;
+ }
+ const b=new Uint8Array(total);let o=0;for(const x of items){b.set(x,o);o+=x.length}return b;
+}
+test('private signed ZIP import uploads pre-encoded parts and protects internal addresses',async()=>{
+ const {env,db}=fixture();
+ const job=await data(await worker.fetch(req('/api/jobs',{
+  method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
+  body:JSON.stringify({name:'Direct Cloud Import',part_count:2})
+ }),env));
+ const url='https://sdmntprcentralindia.oaiusercontent.com/files/random/raw?sig=private-token';
+ const payload=storedZip([['part_00.m4a',new Uint8Array(200)],['part_01.m4a',new Uint8Array(200)]]);
+ const oldFetch=globalThis.fetch;
+ globalThis.fetch=async(u,options)=>{assert.equal(u,url);assert.equal(options.redirect,'error');return new Response(payload,{status:200,headers:{'Content-Length':String(payload.length)}})};
+ try {
+  const api='/api/jobs/'+job.job_id+'/import-archive';
+  const bad=await worker.fetch(req(api,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({source_url:'http://127.0.0.1/secrets'})}),env);
+  assert.equal(bad.status,400);
+  const unauthorized=await worker.fetch(req(api,{method:'POST',headers:{Authorization:'Bearer '+'C'.repeat(44),'Content-Type':'application/json'},body:JSON.stringify({source_url:url})}),env);
+  assert.equal(unauthorized.status,401);
+  const response=await worker.fetch(req(api,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({source_url:url})}),env);
+  assert.equal(response.status,200,await response.clone().text());
+  const imported=await data(response);
+  assert.equal(imported.imported,2);
+  assert.equal(db.chunks.get(job.job_id+':0').status,'uploaded');
+  assert.equal(db.chunks.get(job.job_id+':1').status,'uploaded');
+  const again=await data(await worker.fetch(req(api,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({source_url:url})}),env));
+  assert.equal(again.imported,0,'already-uploaded chunks must not be overwritten');
+  const page=await worker.fetch(req('/import/'+job.job_id),env);
+  assert.equal(page.status,200);
+  assert.match(await page.text(),/Signed private ZIP link/);
+ }finally{globalThis.fetch=oldFetch}
 });
