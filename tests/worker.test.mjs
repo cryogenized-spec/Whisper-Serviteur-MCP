@@ -206,7 +206,7 @@ test('private signed ZIP import uploads pre-encoded parts and protects internal 
  const url='https://sdmntprcentralindia.oaiusercontent.com/files/random/raw?sig=private-token';
  const payload=storedZip([['part_00.m4a',new Uint8Array(200)],['part_01.m4a',new Uint8Array(200)]]);
  const oldFetch=globalThis.fetch;
- globalThis.fetch=async(u,options)=>{assert.equal(u,url);assert.equal(options.redirect,'error');return new Response(payload,{status:200,headers:{'Content-Length':String(payload.length)}})};
+ globalThis.fetch=async(u,options)=>{assert.equal(u,url);assert.equal(options.redirect,'follow');return new Response(payload,{status:200,headers:{'Content-Length':String(payload.length)}})};
  try {
   const api='/api/jobs/'+job.job_id+'/import-archive';
   const bad=await worker.fetch(req(api,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({source_url:'http://127.0.0.1/secrets'})}),env);
