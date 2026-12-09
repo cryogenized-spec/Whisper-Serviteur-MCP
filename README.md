@@ -8,6 +8,12 @@ Isolated staging: https://whisper-serviteur-mcp-staging.cryogenized.workers.dev/
 
 Cloudflare Whisper Large V3 Turbo runs the inference remotely; no Android APK or local AI model is required. Workers KV temporarily holds audio for 24 hours, and D1 stores transcripts under individual staff identities. User keys are SHA-256 hashed, with OAuth 2.0 public-client PKCE registration and 13 MCP tools. R2 is not used.
 
+## Native ChatGPT attachments (v0.3.0)
+
+Attach one recording (up to 25 MiB) directly in a ChatGPT conversation and request transcription using `transcribe_attachment`. The tool advertises `_meta["openai/fileParams"]` and accepts the host-provided `file` object containing `download_url`, `file_id`, and optional `mime_type` and `file_name`. The Worker retrieves the authorized private file URL, stores audio in existing temporary KV, and calls the same Whisper pipeline. An optional `job_id` resumes an owned single-file job awaiting upload. Completed jobs are returned without repeated inference. URLs are not persisted or returned by the new tool. HTTPS OpenAI file hosts are allowed; each redirect is revalidated and the existing byte limit is enforced. If a supported client provides a different legitimate download host, verify its provenance before expanding the allowlist.
+
+After deployment, rescan the plugin's tools in ChatGPT if necessary. Test with a real audio attachment on Android and desktop: mocked transfer tests alone cannot prove the ChatGPT host injects audio file parameters. Existing browser upload and multipart paths remain available. The new native tool currently accepts one independently playable recording, not multipart archives.
+
 ## Recordings up to 25 MiB
 
 Create a transcription with the create_transcription MCP tool, open the private upload link and select one audio recording. The browser uploads the original file and calls the Cloudflare Whisper service.
