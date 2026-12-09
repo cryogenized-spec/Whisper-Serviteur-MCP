@@ -22,7 +22,7 @@ function fixture() {
     }
     if(sql.startsWith('SELECT id,name,role FROM users'))return args[0]===user.key_hash?{id:user.id,name:user.name,role:user.role}:null;
     if(sql.startsWith('SELECT j.user_id FROM jobs')){const j=jobs.get(args[0]);return j&&j.upload_hash===args[1]&&j.upload_expires>Date.now()/1000?{user_id:j.user_id}:null}
-    if(sql.startsWith('SELECT * FROM jobs WHERE')){const j=jobs.get(args[0]);return j&&j.user_id===args[1]?{...j}:null}
+    if(sql.startsWith('SELECT * FROM jobs WHERE')){const j=jobs.get(args[0]);return j&&(args.length===1||j.user_id===args[1])?{...j}:null}
     if(sql.startsWith('SELECT status FROM job_chunks')){const p=chunks.get(chunkKey(args[0],args[1]));return p?{status:p.status}:null}
     if(sql.startsWith('SELECT * FROM job_chunks'))return {...chunks.get(chunkKey(args[0],args[1]))};
     if(sql.startsWith('SELECT part_index FROM job_chunks')){const a=[...chunks.values()].find(x=>x.job_id===args[0]&&['uploaded','failed'].includes(x.status));return a?{part_index:a.part_index}:null}
@@ -38,6 +38,14 @@ function fixture() {
     if(sql.startsWith('SELECT redirects FROM clients')){const c=clients.get(args[0]);return c?{redirects:JSON.stringify(c.redirects)}:null}
     if(sql.startsWith('DELETE FROM codes')){const c=codes.get(args[0]);if(!c||c.client_id!==args[1]||c.redirect_uri!==args[2]||c.challenge!==args[3])return null;codes.delete(args[0]);return {user_id:c.user_id}}
     if(sql.startsWith('SELECT id FROM users'))return users.has(args[0])?{id:args[0]}:null;
+    if(sql.startsWith("UPDATE jobs SET status='uploading'")){
+      const j=jobs.get(args[1]);if(!j||j.status!=='awaiting_upload')return null;
+      Object.assign(j,{status:'uploading',updated:args[0]});return {id:j.id};
+    }
+    if(sql.startsWith("UPDATE jobs SET status='processing',attempt=")){
+      const j=jobs.get(args[2]);if(!j||!['uploaded','failed'].includes(j.status))return null;
+      Object.assign(j,{status:'processing',attempt:args[0],updated:args[1],error:null});return {id:j.id};
+    }
     if(sql.startsWith('UPDATE jobs SET status=')){return null}
     throw Error('Unhandled first SQL: '+sql);
    },
@@ -68,9 +76,13 @@ function fixture() {
       j.upload_hash=args[0];j.upload_expires=args[1];j.updated=args[2];return {success:true};
     }
     if(sql.startsWith('UPDATE jobs SET status=')){
-      const id=sql.includes("bytes=?,transcript=?,segments=?")?args[4]:args[1];
+      const id=sql.includes("bytes=?,transcript=?,segments=?")?args[4]:sql.includes("bytes=?,sha256=?")?args[3]:sql.includes("transcript=?,segments=?,vtt=?")?args[4]:sql.includes("error=?,updated=?")?args[2]:args[1];
       const j=jobs.get(id);if(!j)throw Error('Missing job update');
       if(sql.includes("bytes=?,transcript=?,segments=?"))Object.assign(j,{status:'completed',bytes:args[0],transcript:args[1],segments:args[2],vtt:null,updated:args[3]});
+      else if(sql.startsWith("UPDATE jobs SET status='uploaded'"))Object.assign(j,{status:'uploaded',bytes:args[0],sha256:args[1],updated:args[2],error:null});
+      else if(sql.startsWith("UPDATE jobs SET status='completed'"))Object.assign(j,{status:'completed',transcript:args[0],segments:args[1],vtt:args[2],updated:args[3],error:null});
+      else if(sql.startsWith("UPDATE jobs SET status='awaiting_upload'"))Object.assign(j,{status:'awaiting_upload',updated:args[0]});
+      else if(sql.startsWith("UPDATE jobs SET status='failed'"))Object.assign(j,{status:'failed',error:args[0],updated:args[1]});
       else Object.assign(j,{status:'processing_parts',updated:args[0]});
       return {success:true};
     }
@@ -98,7 +110,7 @@ const data=async r=>r.json();
 test('health, OAuth discovery and protected MCP response',async()=>{
  const {env}=fixture();
  const h=await data(await worker.fetch(req('/health'),env));
- assert.equal(h.version,'0.2.2');
+ assert.equal(h.version,'0.3.0');
  const meta=await data(await worker.fetch(req('/.well-known/oauth-authorization-server'),env));
  assert.equal(meta.code_challenge_methods_supported[0],'S256');
  assert.ok(meta.registration_endpoint.endsWith('/register'));
@@ -125,7 +137,7 @@ test('PKCE authorization-code exchange grants bearer MCP tools',async()=>{
  assert.equal(token.status,200);
  const access=(await data(token)).access_token;
  const mcp=await data(await worker.fetch(req('/mcp',{method:'POST',headers:{Authorization:'Bearer '+access,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})}),env));
- assert.equal(mcp.result.tools.length,14);
+ assert.equal(mcp.result.tools.length,15);
 });
 
 test('two pre-encoded audio parts upload, transcribe and merge',async()=>{
@@ -224,5 +236,42 @@ test('private signed ZIP import uploads pre-encoded parts and protects internal 
   const page=await worker.fetch(req('/import/'+job.job_id),env);
   assert.equal(page.status,200);
   assert.match(await page.text(),/Signed private ZIP link/);
+ }finally{globalThis.fetch=oldFetch}
+});
+
+
+test('native ChatGPT attachment metadata, existing-job import, and URL validation',async()=>{
+ const {env,db,modelCalls}=fixture();
+ const rpc=async(method,params)=>data(await worker.fetch(req('/mcp',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),env));
+ const tools=(await rpc('tools/list')).result.tools;
+ const t=tools.find(x=>x.name==='transcribe_attachment');
+ assert.deepEqual(t._meta['openai/fileParams'],['file']);
+ assert.deepEqual(t.inputSchema.properties.file.required,['download_url','file_id']);
+ assert.deepEqual(Object.keys(t.inputSchema.properties.file.properties).sort(),['download_url','file_id','file_name','mime_type']);
+ const call=async a=>(await rpc('tools/call',{name:'transcribe_attachment',arguments:a})).result;
+ const job=await data(await worker.fetch(req('/api/jobs',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({name:'Existing meeting'})}),env));
+ const file={download_url:'https://files.oaiusercontent.com/file-test?sig=temporary',file_id:'file-test',file_name:'meeting.m4a',mime_type:'audio/mp4'};
+ const oldFetch=globalThis.fetch;let downloads=0;
+ const payload=new Uint8Array(300);
+ globalThis.fetch=async(u,opts)=>{downloads++;assert.equal(u,file.download_url);assert.equal(opts.redirect,'manual');return new Response(payload,{headers:{'Content-Type':'audio/mp4','Content-Length':String(payload.length)}})};
+ try{
+  const bad=await call({file:{...file,download_url:'https://files.oaiusercontent.com.attacker.example/'}});
+  assert.equal(bad.isError,true);assert.equal(downloads,0);
+  const badOwner=await call({file,job_id:'unknown-job'});
+  assert.equal(badOwner.isError,true);assert.equal(downloads,0);
+  const result=JSON.parse((await call({file,job_id:job.job_id})).content[0].text);
+  assert.equal(result.job_id,job.job_id);assert.equal(result.status,'completed');assert.equal(modelCalls(),1);
+  assert.equal(db.jobs.get(job.job_id).transcript,'Recorded part 1');
+  const repeated=JSON.parse((await call({file,job_id:job.job_id})).content[0].text);
+  assert.equal(repeated.status,'completed');assert.equal(downloads,1);assert.equal(modelCalls(),1);
+  const fresh=JSON.parse((await call({file})).content[0].text);
+  assert.equal(fresh.status,'completed');assert.notEqual(fresh.job_id,job.job_id);assert.equal(modelCalls(),2);
+  globalThis.fetch=async()=>new Response(null,{status:302,headers:{Location:'https://127.0.0.1/private'}});
+  assert.equal((await call({file})).isError,true);
+  globalThis.fetch=async()=>new Response(payload,{headers:{'Content-Length':String(26*1024*1024)}});
+  assert.equal((await call({file})).isError,true);
+  globalThis.fetch=async()=>new Response('expired',{status:403});
+  assert.equal((await call({file})).isError,true);
+  assert.equal(db.jobs.size,2,'failed download must not create a new job');
  }finally{globalThis.fetch=oldFetch}
 });
