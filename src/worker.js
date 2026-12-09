@@ -252,7 +252,58 @@ const props=(p={},req=[])=>({type:"object",properties:p,required:req,additionalP
 const str=(description)=>({type:"string",description});
 const jid=str("Transcription job ID");
 const tool=(name,description,inputSchema,readOnlyHint=false)=>({name,description,inputSchema,annotations:{readOnlyHint,openWorldHint:false}});
+
+const attachmentSchema=props({download_url:str("Temporary authorized download URL supplied by ChatGPT"),file_id:str("ChatGPT file identifier"),mime_type:str("Optional MIME type"),file_name:str("Optional original filename")},["download_url","file_id"]);
+function trustedAttachmentURL(value){
+ let u;try{u=new URL(value)}catch{fail("Invalid attachment URL")}
+ if(u.protocol!=="https:"||u.port||u.username||u.password||u.hash||!(u.hostname==="oaiusercontent.com"||u.hostname.endsWith(".oaiusercontent.com")))fail("Attachment must use an authorized OpenAI file host");
+ return u.href;
+}
+async function fetchAttachment(file){
+ if(!file||typeof file.file_id!=="string"||!file.file_id||typeof file.download_url!=="string")fail("Attach an audio file in ChatGPT");
+ let source=trustedAttachmentURL(file.download_url);
+ if(file.mime_type&&!/^(audio\/|application\/octet-stream$|video\/mp4$|video\/webm$)/i.test(file.mime_type))fail("Attach a supported audio recording");
+ const signal=AbortSignal.timeout(120000);
+ for(let i=0;i<4;i++){
+  let response;
+  try{response=await fetch(source,{method:"GET",redirect:"manual",signal})}catch{fail("Private attachment download failed; refresh the attachment and retry",502)}
+  if([301,302,303,307,308].includes(response.status)){
+   const location=response.headers.get("Location");
+   if(response.body)await response.body.cancel();
+   if(!location)fail("Attachment redirect has no destination",502);
+   source=trustedAttachmentURL(new URL(location,source).href);
+   continue;
+  }
+  if(!response.ok||!response.body){if(response.body)await response.body.cancel();fail("Attachment download failed (HTTP "+response.status+"); refresh the attachment and retry",502)}
+  const type=response.headers.get("Content-Type")||"";
+  if(/^(text\/|application\/(?:json|xml|zip|pdf))/i.test(type)){await response.body.cancel();fail("Download did not return audio",415)}
+  if(Number(response.headers.get("Content-Length"))>MAX){await response.body.cancel();fail("Audio exceeds 25 MiB; use independently playable parts",413)}
+  return response;
+ }
+ fail("Too many attachment redirects",502);
+}
+async function transcribeAttachment(e,usr,a,o){
+ let j;
+ if(a.job_id){
+  j=await own(e,a.job_id,usr.id);
+  if(j.status==="completed")return {job_id:j.id,...summary(j)};
+  if(j.status!=="awaiting_upload"||(await partManifest(e,j)).parts.length)fail("Select an unfinished single-recording job awaiting audio",409);
+ }
+ const response=await fetchAttachment(a.file);
+ try{
+  if(!j){const created=await newJob(e,usr,{name:a.name||a.file.file_name,language:a.language},o);j=await own(e,created.job_id,usr.id)}
+  await storeAudio(e,response,j);
+ }catch(err){
+  if(response.body&&!response.body.locked)try{await response.body.cancel()}catch{}
+  if(j)return {job_id:j.id,status:"awaiting_upload",error:err.status?err.message:"Attachment storage failed; retry the same job"};
+  throw err;
+ }
+ const result=await processJob(e,await own(e,j.id,usr.id));
+ return {...result,job_id:j.id};
+}
+
 const TOOLS=[
+ {...tool("transcribe_attachment","Transcribe an audio file attached in ChatGPT directly, without a browser upload. Supply the native file parameter. Optionally resume an existing single-file job awaiting upload. Maximum 25 MiB.",props({file:attachmentSchema,name:str("Optional recording title"),language:str("Optional ISO language code"),job_id:jid},["file"])),_meta:{"openai/fileParams":["file"]}},
  tool("create_transcription","Create a private upload link for one recording up to 25 MiB, or for 2-48 independently playable audio parts each up to 25 MiB. Select the numbered parts in your browser; this is not arbitrary byte splitting.",props({name:str("Meeting title"),language:str("Optional ISO language code; omit for auto-detection"),part_count:{type:"integer",minimum:1,maximum:MAX_PARTS,description:"Number of independently playable audio files, already split at audio-frame boundaries. Default 1."}})),
  tool("get_transcription_status","Inspect status and errors for your own recording.",props({job_id:jid},["job_id"]),true),
  tool("renew_upload_link","Recover or rotate a private upload URL for an unfinished recording. Previous links are revoked.",props({job_id:jid},["job_id"])),
@@ -272,7 +323,8 @@ const ADMIN=[
 ];
 const int=(x,d,min,max)=>Number.isInteger(x)?Math.max(min,Math.min(max,x)):d;
 async function dispatch(e,usr,name,a,o){
- if(name==="get_service_info")return {model:MODEL,storage:"KV temporary audio, D1 transcripts",max_audio_bytes_per_part:MAX,max_parts:MAX_PARTS,audio_retention_seconds:TTL,diarization:false,long_file_support:"pre-segmented playable files; no arbitrary byte splitting",timestamps:"per-part relative for multipart; combined transcript text available"};
+ if(name==="get_service_info")return {model:MODEL,storage:"KV temporary audio, D1 transcripts",max_audio_bytes_per_part:MAX,max_parts:MAX_PARTS,audio_retention_seconds:TTL,diarization:false,native_chatgpt_attachment_support:true,long_file_support:"pre-segmented playable files; no arbitrary byte splitting",timestamps:"per-part relative for multipart; combined transcript text available"};
+ if(name==="transcribe_attachment")return transcribeAttachment(e,usr,a,o);
  if(name==="create_transcription")return newJob(e,usr,a,o);
  if(name==="list_transcriptions")return {jobs:(await all(e,"SELECT id,name,status,created,updated,bytes,sha256,language,error FROM jobs WHERE user_id=? ORDER BY created DESC LIMIT ?",usr.id,int(a.limit,20,1,100))).map(summary)};
  if(ADMIN.some(t=>t.name===name)){
@@ -305,7 +357,7 @@ async function mcp(e,r,u){
  if(q.id===undefined)return new Response(null,{status:202});
  if(q.method==="initialize"){
   const requested=q.params?.protocolVersion;const version=["2024-11-05","2025-03-26","2025-06-18","2025-11-25"].includes(requested)?requested:"2025-11-25";
-  return rpc(q.id,{protocolVersion:version,capabilities:{tools:{}},serverInfo:{name:"Whisper Serviteur",version:"0.2.2"},instructions:"Create a transcription, open its private upload link, select the original recording, then retrieve status and transcript. No local inference."})
+  return rpc(q.id,{protocolVersion:version,capabilities:{tools:{}},serverInfo:{name:"Whisper Serviteur",version:"0.3.0"},instructions:"For an attached audio file, use transcribe_attachment with the native file input. For other clients or oversized recordings, use create_transcription and the private browser uploader. Retrieve status and transcript. No local inference."})
  }
  if(q.method==="ping")return rpc(q.id,{});
  if(q.method==="tools/list")return rpc(q.id,{tools:usr.role==="admin"?[...TOOLS,...ADMIN]:TOOLS});
@@ -320,7 +372,7 @@ const home=()=>page("Whisper Serviteur",'<p>Cloud transcription with Whisper Lar
 export default {async fetch(r,e){
  const u=new URL(r.url),p=u.pathname;
  try{
-  if(p==="/health")return json({service:"whisper-serviteur-mcp",version:"0.2.2",model:MODEL,storage:"kv+d1",status:"ready"});
+  if(p==="/health")return json({service:"whisper-serviteur-mcp",version:"0.3.0",model:MODEL,storage:"kv+d1",status:"ready"});
   if(p==="/"&&r.method==="GET")return html(home());
   const o=await oauth(e,r,u);if(o)return o;
   if(p==="/mcp")return mcp(e,r,u);
