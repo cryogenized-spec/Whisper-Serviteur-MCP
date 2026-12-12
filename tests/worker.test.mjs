@@ -264,7 +264,10 @@ test('native ChatGPT attachment metadata, existing-job import, and URL validatio
   assert.equal(db.jobs.get(job.job_id).transcript,'Recorded part 1');
   const repeated=JSON.parse((await call({file,job_id:job.job_id})).content[0].text);
   assert.equal(repeated.status,'completed');assert.equal(downloads,1);assert.equal(modelCalls(),1);
-  const fresh=JSON.parse((await call({file})).content[0].text);
+  const azureFile={...file,download_url:'https://oaisdmntprindiasocentral.blob.core.windows.net/attachments/test?sig=temporary'};
+  globalThis.fetch=async(u,opts)=>{downloads++;assert.equal(u,azureFile.download_url);assert.equal(opts.redirect,'manual');return new Response(payload,{headers:{'Content-Type':'audio/mp4','Content-Length':String(payload.length)}})};
+  assert.equal((await call({file:{...file,download_url:'https://other.blob.core.windows.net/test'}})).isError,true);
+  const fresh=JSON.parse((await call({file:azureFile})).content[0].text);
   assert.equal(fresh.status,'completed');assert.notEqual(fresh.job_id,job.job_id);assert.equal(modelCalls(),2);
   globalThis.fetch=async()=>new Response(null,{status:302,headers:{Location:'https://127.0.0.1/private'}});
   assert.equal((await call({file})).isError,true);

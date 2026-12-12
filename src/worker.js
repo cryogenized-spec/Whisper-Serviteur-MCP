@@ -256,7 +256,7 @@ const tool=(name,description,inputSchema,readOnlyHint=false)=>({name,description
 const attachmentSchema=props({download_url:str("Temporary authorized download URL supplied by ChatGPT"),file_id:str("ChatGPT file identifier"),mime_type:str("Optional MIME type"),file_name:str("Optional original filename")},["download_url","file_id"]);
 function trustedAttachmentURL(value){
  let u;try{u=new URL(value)}catch{fail("Invalid attachment URL")}
- if(u.protocol!=="https:"||u.port||u.username||u.password||u.hash||!(u.hostname==="oaiusercontent.com"||u.hostname.endsWith(".oaiusercontent.com")))fail("Attachment must use an authorized OpenAI file host");
+ if(u.protocol!=="https:"||u.port||u.username||u.password||u.hash||!(u.hostname==="oaiusercontent.com"||u.hostname.endsWith(".oaiusercontent.com")||u.hostname==="oaisdmntprindiasocentral.blob.core.windows.net"))fail("Attachment must use an authorized OpenAI file host (received host: "+u.hostname+"; scheme: "+u.protocol+"; disallowed URL components: "+Boolean(u.port||u.username||u.password||u.hash)+")");
  return u.href;
 }
 async function fetchAttachment(file){
